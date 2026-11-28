@@ -1,0 +1,16 @@
+.venv/
+data/
+.env
+__pycache__/
+*.pyc
+web/node_modules/
+web/dist/
+training/tools/
+.pytest_cache/
+.claude/
+*.gguf
+*.safetensors
+*.zip
+web/*.tsbuildinfo
+# generated one-line loader for pasting into Kaggle (rebuild from the .py)
+training/kaggle/kaggle_one_cell.txt
