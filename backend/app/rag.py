@@ -23,7 +23,10 @@ def _terms(text: str) -> set[str]:
 def retrieve(query: str, mode: str = "concise", source_ids: list[int] | None = None) -> list[dict]:
     """Vector search, then a light lexical re-rank (helps with names/case titles), then per-document diversity."""
     k = K_BY_MODE.get(mode, 5)
-    hits = vectorstore.search(vectorstore.embed_query(query), k=max(30, k * 4), source_ids=source_ids)
+    if source_ids:
+        return _retrieve_attachments(query, mode, source_ids)
+    private = [r["id"] for r in db.q("SELECT id FROM sources WHERE category = 'attachment'")]
+    hits = vectorstore.search(vectorstore.embed_query(query), k=max(30, k * 4), exclude_source_ids=private)
     qt = _terms(query)
     for h in hits:
         overlap = len(qt & _terms(h["title"] + " " + h["text"])) / max(1, len(qt))
@@ -44,6 +47,17 @@ def retrieve(query: str, mode: str = "concise", source_ids: list[int] | None = N
         if len(out) >= k:
             break
     return out
+
+
+def _retrieve_attachments(query: str, mode: str, source_ids: list[int]) -> list[dict]:
+    """Chat attachments: a small file is used whole, in page order (so "what does this say?" and "summarize it" work);
+    a big one by similarity, without the similarity floor (the user pointed at this file, so it is relevant)."""
+    k = {"concise": 6, "summary": 10, "detailed": 12}.get(mode, 6)
+    hits = vectorstore.search(vectorstore.embed_query(query), k=200, source_ids=source_ids)
+    if len(hits) <= k:
+        # chunk ids are "<document id>:<chunk number>": sort numerically to keep page order
+        return sorted(hits, key=lambda h: (h["document_id"], int(str(h["id"]).rsplit(":", 1)[-1] or 0)))
+    return sorted(hits, key=lambda h: h["similarity"], reverse=True)[:k]
 
 
 def _citations(chunks: list[dict]) -> list[dict]:
@@ -113,7 +127,7 @@ def verify(answer: str, chunks: list[dict], model: str, question: str | None = N
               "For EACH statement fill in, in this order:\n"
               "- source: the number of the source that best supports it (check the one it cites first), or 0 if none does.\n"
               # The full quote matters: a key-words-only version (faster) stopped catching the riots-vs-train-fire mix-up.
-              "- evidence: the shortest source sentence(s) that back it, copied (\"\" if none).\n"
+              "- evidence: the shortest source sentence that backs it, copied, at most 40 words (\"\" if none).\n"
               "- evidence_event: which event or case the evidence sentence describes, in a few words.\n"
               "- fact_moved: true ONLY if the source says this fact about a different event, case or person than the one the "
               "statement attaches it to (e.g. the source says it about the riots that followed, the statement says it about "
@@ -132,7 +146,7 @@ def verify(answer: str, chunks: list[dict], model: str, question: str | None = N
               "Return JSON: results = list of {i, source, evidence, evidence_event, fact_moved, supported, cited_ok}.")
     try:
         raw = ollama_client.chat(model, [{"role": "user", "content": prompt}],
-                                 options={"temperature": 0, "num_ctx": NUM_CTX, "num_predict": 200 + 260 * len(claims)},  # a cap only: too low cut the JSON off on long judgment quotes
+                                 options={"temperature": 0, "num_ctx": NUM_CTX, "num_predict": 400 + 300 * len(claims)},  # a cap only: too low cut the JSON off on long judgment / OCR quotes
                                  fmt=VERIFY_SCHEMA)
         res = {r["i"]: r for r in json.loads(raw).get("results", [])}
     except Exception:
@@ -324,13 +338,17 @@ def _web_intent(text: str) -> bool:
     return (has_web and has_verb) or any(close(w, ("google", "googled")) for w in words if len(w) >= 5)
 
 
-def understand(question: str, history: list[dict], model: str) -> tuple[str, bool, str]:
-    """(clean standalone question, user asked for a web search, keyword search query). One short model call."""
+def understand(question: str, history: list[dict], model: str, attached: list[str] | None = None) -> tuple[str, bool, str]:
+    """(clean standalone question, user asked for a web search, keyword search query). One short model call.
+    `attached`: names of files attached in this chat; "this", "it", "the image" refer to them."""
     lines = []
     for h in history[-6:]:
         text = re.sub(r"\s*\[\d+\]", "", h["content"])[:600]
         lines.append(f"{'User' if h['role'] == 'user' else 'Assistant'}: {text}")
     convo = ("Conversation so far:\n" + "\n".join(lines) + "\n\n") if lines else ""
+    if attached:
+        convo += (f"The user attached these files to the chat: {', '.join(attached)}. Words like \"this\", \"it\", "
+                  "\"the file\", \"the image\", \"the page\" or \"the document\" refer to them; name the file in the question.\n\n")
     try:
         raw = ollama_client.chat(model, [{"role": "user", "content": UNDERSTAND_PROMPT.format(conversation=convo, question=question)}],
                                  options={"temperature": 0, "num_ctx": NUM_CTX, "num_predict": 120}, fmt=UNDERSTAND_SCHEMA)
@@ -378,7 +396,9 @@ def answer_stream(question: str, model: str, mode_requested: str = "auto", histo
     asked = question
     # Every message: fix typos, resolve follow-ups, and spot "search the web" requests (one short call to the 7B).
     yield {"type": "status", "text": "Understanding the question..."}
-    question, web, search_query = understand(question, history, verifier_model(model))
+    attached = [r["name"] for r in db.q(f"SELECT name FROM sources WHERE category = 'attachment' AND id IN "
+                                        f"({','.join('?' * len(source_ids))})", source_ids)] if source_ids else []
+    question, web, search_query = understand(question, history, verifier_model(model), attached)
     web_info = None
     if web:
         from . import websearch

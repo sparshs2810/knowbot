@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import re
 import shutil
+from datetime import datetime
 from pathlib import Path
 
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
@@ -262,6 +263,9 @@ def chat(chat_id: int):
     msgs = db.q("SELECT * FROM messages WHERE chat_id = ? ORDER BY id", (chat_id,))
     for m in msgs:
         m["citations"], m["flags"] = json.loads(m["citations"]), json.loads(m["flags"])
+    ids = json.loads(c.get("attachments") or "[]")
+    c["attachments"] = [{"source_id": s["id"], "name": s["name"], "status": s["status"]} for s in
+                        db.q(f"SELECT id, name, status FROM sources WHERE id IN ({','.join('?' * len(ids)) or 'NULL'})", ids)]
     return {"chat": c, "messages": msgs}
 
 
@@ -277,6 +281,26 @@ class Ask(BaseModel):
     model: str | None = None
     mode: str = "auto"
     allow_general: bool = False
+    attachments: list[int] | None = None  # source ids of files attached in this chat (None = keep the chat's list)
+
+
+ATTACH_EXTS = {".pdf", ".png", ".jpg", ".jpeg", ".tif", ".tiff", ".bmp", ".webp", ".docx", ".txt", ".md"}
+
+
+@app.post("/api/chat/attachments")
+async def attach(file: UploadFile = File(...)):
+    """Saves a file attached in chat and reads it (OCR for images and scanned PDF pages) as a private source."""
+    name = Path(file.filename or "attachment").name
+    if Path(name).suffix.lower() not in ATTACH_EXTS:
+        _bad(ValueError("Attach a PDF, an image (PNG, JPG, TIFF, BMP, WEBP), DOCX, TXT or MD file"))
+    safe = re.sub(r"[^A-Za-z0-9._ -]", "_", name)
+    folder = UPLOAD_DIR / "chat"
+    folder.mkdir(parents=True, exist_ok=True)
+    dest = folder / f"{datetime.now().strftime('%Y%m%d-%H%M%S-%f')}-{safe}"
+    with dest.open("wb") as f:
+        shutil.copyfileobj(file.file, f)
+    sid = knowledge.create_source("upload", safe, "attachment", {"path": str(dest), "ocr": "auto", "title": safe})
+    return {"source_id": sid, "name": safe, "job_id": _sync_job(sid, safe)}
 
 
 @app.post("/api/chat")
@@ -286,13 +310,18 @@ def ask(body: Ask):
         _bad(ValueError("Empty message"))
     model = body.model or db.get_setting("default_model", DEFAULT_CHAT_MODEL)
     chat_id = body.chat_id or rag.new_chat(text, model)
+    if body.attachments is not None:
+        ok = {r["id"] for r in db.q(f"SELECT id FROM sources WHERE category = 'attachment' AND id IN "
+                                    f"({','.join('?' * len(body.attachments)) or 'NULL'})", body.attachments)}
+        db.ex("UPDATE chats SET attachments = ? WHERE id = ?", (json.dumps([i for i in body.attachments if i in ok]), chat_id))
+    attached = json.loads((db.one("SELECT attachments FROM chats WHERE id = ?", (chat_id,)) or {}).get("attachments") or "[]")
     history = rag.history_for(chat_id)
     rag.save_message(chat_id, "user", text)
 
     def stream():
         yield json.dumps({"type": "chat", "chat_id": chat_id}) + "\n"
         try:
-            for ev in rag.answer_stream(text, model, body.mode, history, body.allow_general):
+            for ev in rag.answer_stream(text, model, body.mode, history, body.allow_general, source_ids=attached or None):
                 if ev["type"] == "done":
                     ev["message_id"] = rag.save_message(chat_id, "assistant", ev["content"], ev["mode"], model, ev["citations"], ev["flags"])
                 yield json.dumps(ev) + "\n"

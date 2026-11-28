@@ -39,8 +39,10 @@ python -m venv .venv
 .\.venv\Scripts\python -m pip install torch --index-url https://download.pytorch.org/whl/cu128
 ```
 ```powershell
-.\.venv\Scripts\python -m pip install transformers peft bitsandbytes accelerate datasets pyyaml safetensors sentencepiece fastapi "uvicorn[standard]" httpx lancedb pyarrow trafilatura beautifulsoup4 pypdf python-docx python-multipart psutil numpy defusedxml pytest rapidocr_onnxruntime pypdfium2
+.\.venv\Scripts\python -m pip install transformers peft bitsandbytes accelerate datasets pyyaml safetensors sentencepiece fastapi "uvicorn[standard]" httpx lancedb pyarrow trafilatura beautifulsoup4 pypdf python-docx python-multipart psutil numpy defusedxml pytest rapidocr_onnxruntime pypdfium2 python-doctr
 ```
+`python-doctr` can pull in a CPU-only torch. If `python -c "import torch; print(torch.cuda.is_available())"` prints
+`False` afterwards, re-run the CUDA torch install above (add `torchvision` to it).
 GGUF export uses llama.cpp's Python converter (nothing is compiled). Install only `gguf-py`. Don't install llama.cpp's
 requirements file: it pins a CPU-only torch that would replace the CUDA build.
 ```powershell
@@ -105,18 +107,29 @@ Pages are read for that answer only and are **not** saved to your knowledge base
 - For whole-web search, create a free **Brave Search API** key and set `KB_BRAVE_API_KEY` in `.env`.
 - Search-engine result pages (DuckDuckGo, Google, Bing) are not scraped: they block bots or forbid it.
 
-## Scanned PDFs (OCR)
+## Images, scanned PDFs and chat attachments (OCR)
 
-Pages without a usable text layer are rendered at about 290 dpi (pypdfium2) and read with **RapidOCR** (PP-OCR models
-on ONNX Runtime): local, CPU-only, no Tesseract install. Choose per source:
+**In chat**, click 📎 (or drop a file on the message box) to attach images (PNG, JPG, TIFF, BMP, WEBP) or PDFs. The file
+is read on this PC, with OCR for photos and scanned pages, and that chat then answers only from the attached file(s), with
+citations; follow-ups keep using them. Attachments are private to their chat (other chats don't search them).
+
+OCR engine: **docTR** (fast_base detector + PARSeq recognizer, on the GPU), with **RapidOCR** (CPU) as a fallback.
+Set `KB_OCR_ENGINE=doctr|rapidocr` to choose. Benchmark on pages with known text (words recovered):
+
+| Engine | 4 scanned pages | Phone photo | Seconds / page |
+|---|---|---|---|
+| **docTR (GPU)** | **98.5%** | **97.7%** | **0.6–0.8** |
+| RapidOCR (CPU) | 93.9% | 63.4% | 1.3–5.6 |
+| Qwen2.5-VL 7B (vision LLM) | 98.0% | 96.9% | 9–14, and it invented and silently dropped text, so it is not used |
+
+Pages are rendered at about 290 dpi (pypdfium2). For PDF sources, choose:
 
 - **Auto** (default for uploads and crawled PDFs): OCR only pages that have no text.
 - **Every page**: for PDFs whose text layer is garbled, such as old judgments with a poor earlier OCR.
 - **Off**: fastest. The default for the Indian Supreme Court sync, where almost every judgment already has text.
 
-Measured on a 300 dpi scan of a Supreme Court page: 93% of words recovered, about 7 s per page. On an old 1962
-judgment, fresh OCR fixed errors in the stored text ("Gess-Levy 011 sugar cane… Constitution of fadia" →
-"Cess—Levy on sugar cane… Constitution of India"). The website crawler can also read PDFs linked from the site.
+The website crawler can also read PDFs linked from the site. The bulk Supreme Court sync uses RapidOCR on the CPU
+(it runs many processes in parallel, and each GPU model copy would not fit).
 
 ## Kaggle notebook
 
@@ -138,7 +151,8 @@ data/          SQLite, LanceDB, uploads, datasets, runs, logs (created at runtim
 ## Known limits
 - Answer quality depends on the chat model. With 7B models the verifier catches many but not all errors; it
   uses the same model, so a confident misreading can still pass. Citations let you check.
-- OCR (RapidOCR, CPU) takes about 5–7 s per scanned page, and very old or blurry scans still come out with some errors.
+- OCR takes about 1 s per page with docTR on the GPU (5–7 s with RapidOCR on the CPU); very old or blurry scans still
+  come out with some errors. Handwriting is not supported well.
   The crawler does not run JavaScript.
 - arXiv throttles heavy queries (HTTP 429). Category + date-sorted queries are the worst; title/abstract queries are lighter.
 - Wikidata's query service takes 30–80 s for the film query.

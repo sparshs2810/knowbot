@@ -25,3 +25,4 @@ defusedxml==0.7.1
 pytest==9.2.0
 rapidocr_onnxruntime==1.4.4
 pypdfium2==5.15.2
+python-doctr==1.2.0

@@ -148,15 +148,20 @@ def count() -> int:
     return t.count_rows() if t is not None else 0
 
 
-def search(vector: list[float], k: int = 20, source_ids: list[int] | None = None) -> list[dict]:
+def search(vector: list[float], k: int = 20, source_ids: list[int] | None = None,
+           exclude_source_ids: list[int] | None = None) -> list[dict]:
     t = _table()
     if t is None:
         return []
     s = t.search(vector).metric("cosine").limit(k)
-    if _has_index(t):  # ANN: probe more partitions and re-rank candidates with exact distances
-        s = s.nprobes(40).refine_factor(10)
     if source_ids:
-        s = s.where(f"source_id IN ({','.join(str(int(i)) for i in source_ids)})", prefilter=True)
+        # A few sources (e.g. a chat attachment): exact search over just their rows. The approximate index only probes
+        # some partitions, so with a narrow filter it can miss most of a small file's passages.
+        s = s.where(f"source_id IN ({','.join(str(int(i)) for i in source_ids)})", prefilter=True).bypass_vector_index()
+    elif _has_index(t):  # ANN: probe more partitions and re-rank candidates with exact distances
+        s = s.nprobes(40).refine_factor(10)
+    if not source_ids and exclude_source_ids:  # chat attachments stay private to their chat
+        s = s.where(f"source_id NOT IN ({','.join(str(int(i)) for i in exclude_source_ids)})", prefilter=True)
     rows = s.select(["id", "document_id", "source_id", "title", "url", "text"]).to_list()
     for r in rows:
         r["similarity"] = 1.0 - float(r.pop("_distance"))

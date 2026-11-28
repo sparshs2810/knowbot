@@ -229,7 +229,8 @@ def pdf_text(data: bytes, max_pages: int, ocr: str = "off") -> tuple[str, int]:
     """Extracts text from the first max_pages pages (OCR for scanned pages when ocr="auto"/"force").
     Top-level so it can run in a process pool."""
     from .ocr import pdf_pages
-    pages, n = pdf_pages(data, max_pages, ocr)
+    # Runs in a process pool during bulk syncs: use the CPU engine there (one GPU model per process would not fit).
+    pages, n = pdf_pages(data, max_pages, ocr, engine="rapidocr")
     return "\n".join(t for t, _ in pages), n
 
 
@@ -546,7 +547,7 @@ def web(cfg: dict, http: Http, report: Callable[[float, str], None]) -> Iterator
                 continue
             report(done / max_pages, f"Reading PDF {url}" + (" (OCR for scanned pages)" if ocr_mode != "off" else ""))
             from .ocr import pdf_pages
-            pages, _ = pdf_pages(r.content, int(cfg.get("max_pdf_pages", 200)), ocr_mode)
+            pages, _ = pdf_pages(r.content, int(cfg.get("max_pdf_pages", 200)), ocr_mode)  # default engine (docTR)
             text = "\n\n".join(f"[page {i + 1}{', OCR' if o else ''}]\n{t.strip()}" for i, (t, o) in enumerate(pages))
             done += 1
             if len(re.sub(r"\[page \d+(, OCR)?\]", "", text).strip()) > 200:
@@ -576,9 +577,9 @@ def web(cfg: dict, http: Http, report: Callable[[float, str], None]) -> Iterator
 
 def extract_file(path: Path, ocr: str = "auto", report: Callable[[int, int], None] | None = None) -> str:
     ext = path.suffix.lower()
-    if ext == ".pdf":
-        from .ocr import pdf_pages
-        pages, _ = pdf_pages(path.read_bytes(), None, ocr, report)
+    if ext == ".pdf" or ext in (".png", ".jpg", ".jpeg", ".tif", ".tiff", ".bmp", ".webp"):
+        from .ocr import read_file
+        pages = read_file(path.name, path.read_bytes(), ocr, report)
         return "\n\n".join(f"[page {i + 1}{', OCR' if was_ocr else ''}]\n{t.strip()}" for i, (t, was_ocr) in enumerate(pages))
     if ext == ".docx":
         import docx

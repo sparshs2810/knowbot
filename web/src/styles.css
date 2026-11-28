@@ -143,3 +143,24 @@ td.actions { white-space: nowrap; display: flex; gap: 6px; }
   .topbar { gap: 8px; overflow-x: auto; } .health { display: none; }
   .msg.user { max-width: 92%; }
 }
+
+/* chat attachments */
+.composer.drag { outline: 2px dashed var(--accent); outline-offset: -4px; }
+.attachments { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 6px; }
+.att-chip { display: inline-flex; align-items: center; gap: 6px; max-width: 100%; padding: 3px 4px 3px 8px; border: 1px solid var(--border);
+  border-radius: 999px; background: var(--panel-2); font-size: 12.5px; }
+.att-chip.ready { border-color: var(--accent); background: var(--accent-soft); }
+.att-chip.failed { border-color: #c0392b; }
+.att-chip .att-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 220px; }
+.icon-btn { padding: 4px 8px; font-size: 16px; line-height: 1; }
+
+/* copy button on messages: appears on hover */
+.msg { position: relative; }
+.copy-btn { position: absolute; z-index: 2; font-size: 12px; padding: 2px 8px; color: var(--muted); background: var(--panel);
+  opacity: 0; pointer-events: none; transition: opacity 0.12s; }
+.msg:hover .copy-btn, .copy-btn:focus-visible, .copy-btn.copied, .copy-btn.failed { opacity: 1; pointer-events: auto; }
+.msg.assistant .copy-btn { top: 8px; right: 10px; }
+.msg.user .copy-btn { top: 50%; right: calc(100% + 6px); transform: translateY(-50%); white-space: nowrap; }
+.copy-btn.copied { color: var(--accent); border-color: var(--accent); }
+.copy-btn.failed { color: #c0392b; }
+@media (hover: none) { .copy-btn { opacity: 0.8; pointer-events: auto; } }

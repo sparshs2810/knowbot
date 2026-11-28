@@ -3,6 +3,8 @@ import { api, Citation, Message, usePoll } from "../api";
 import { Badge, Markdown } from "../components";
 
 type ChatRow = { id: number; title: string; model?: string; updated_at: string };
+type Attachment = { source_id: number; name: string; state: "reading" | "ready" | "failed"; note?: string };
+const ATTACH_ACCEPT = ".pdf,.png,.jpg,.jpeg,.tif,.tiff,.bmp,.webp,.docx,.txt,.md";
 type ModelRow = { name: string; embedding: boolean; fine_tuned: boolean; parameter_size?: string };
 
 const FLAG_TEXT: Record<string, string> = {
@@ -29,8 +31,38 @@ export default function Chat() {
   const [allowGeneral, setAllowGeneral] = useState(false);
   const [busy, setBusy] = useState(false);
   const [openCite, setOpenCite] = useState<{ msg: number; n: number } | null>(null);
+  const [attachments, setAttachments] = useState<Attachment[]>([]);
+  const [dragging, setDragging] = useState(false);
   const endRef = useRef<HTMLDivElement>(null);
   const abortRef = useRef<AbortController | null>(null);
+  const fileRef = useRef<HTMLInputElement>(null);
+  const reading = attachments.some((a) => a.state === "reading");
+
+  const setAtt = (id: number, patch: Partial<Attachment>) =>
+    setAttachments((as) => as.map((a) => (a.source_id === id ? { ...a, ...patch } : a)));
+
+  const attach = async (files: FileList | File[] | null) => {
+    for (const file of Array.from(files || [])) {
+      const fd = new FormData();
+      fd.append("file", file);
+      try {
+        const r = await api<{ source_id: number; name: string; job_id: number }>("/chat/attachments", { method: "POST", body: fd });
+        setAttachments((as) => [...as, { source_id: r.source_id, name: r.name, state: "reading", note: "Uploading…" }]);
+        // Follow the reading job (OCR for images and scanned pages) until the file can be asked about.
+        for (;;) {
+          await new Promise((res) => setTimeout(res, 1000));
+          const j = await api<{ status: string; progress: number; message?: string; result?: any }>(`/jobs/${r.job_id}`);
+          if (j.status === "running") { setAtt(r.source_id, { note: j.message || "Reading…" }); continue; }
+          setAtt(r.source_id, j.status === "done" && (j.result?.added || j.result?.updated || j.result?.unchanged)
+            ? { state: "ready", note: undefined }
+            : { state: "failed", note: j.message || "Could not read this file" });
+          break;
+        }
+      } catch (e) {
+        setAttachments((as) => [...as, { source_id: -Date.now(), name: file.name, state: "failed", note: (e as Error).message }]);
+      }
+    }
+  };
 
   const chatModels = (modelData?.models || []).filter((m) => !m.embedding);
   useEffect(() => {
@@ -42,10 +74,12 @@ export default function Chat() {
 
   const openChat = async (id: number) => {
     abortRef.current?.abort();
-    const d = await api<{ messages: Message[] }>(`/chats/${id}`);
+    const d = await api<{ messages: Message[]; chat: { attachments?: { source_id: number; name: string; status: string }[] } }>(`/chats/${id}`);
     setChatId(id);
     setMessages(d.messages);
     setOpenCite(null);
+    setAttachments((d.chat.attachments || []).map((a) => ({ source_id: a.source_id, name: a.name,
+      state: a.status === "ok" ? "ready" : a.status === "syncing" ? "reading" : "failed" })));
   };
 
   const newChat = () => {
@@ -53,23 +87,27 @@ export default function Chat() {
     setChatId(null);
     setMessages([]);
     setOpenCite(null);
+    setAttachments([]);
   };
 
   const send = async () => {
     const text = input.trim();
-    if (!text || busy) return;
+    if (!text || busy || reading) return;
     setInput("");
     setBusy(true);
     const ctrl = new AbortController();
     abortRef.current = ctrl;
-    setMessages((m) => [...m, { role: "user", content: text }, { role: "assistant", content: "", pending: true, status: "Searching knowledge base..." }]);
+    const ready = attachments.filter((a) => a.state === "ready");
+    setMessages((m) => [...m, { role: "user", content: text },
+      { role: "assistant", content: "", pending: true, status: ready.length ? "Reading the attached file(s)..." : "Searching knowledge base..." }]);
     const patch = (fn: (m: Message) => Message) =>
       setMessages((ms) => ms.map((m, i) => (i === ms.length - 1 ? fn(m) : m)));
     try {
       const res = await fetch("/api/chat", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ message: text, chat_id: chatId, model, mode, allow_general: allowGeneral }),
+        body: JSON.stringify({ message: text, chat_id: chatId, model, mode, allow_general: allowGeneral,
+          attachments: ready.map((a) => a.source_id) }),
         signal: ctrl.signal,
       });
       if (!res.ok || !res.body) throw new Error((await res.json()).detail || res.statusText);
@@ -130,7 +168,8 @@ export default function Chat() {
             <div className="empty">
               <h2>Ask your knowledge base</h2>
               <p className="muted">Answers come only from your stored sources, with numbered citations. Short by default — ask for a
-                <em> summary</em> or a <em>detailed</em> answer, or pick a style below.</p>
+                <em> summary</em> or a <em>detailed</em> answer, or pick a style below. Use 📎 (or drop a file here) to ask
+                about an image or PDF: its text is read on this PC, with OCR for photos and scans.</p>
               <div className="suggestions">
                 {["What did the Supreme Court decide in Miranda v. Arizona?", "Summarize the causes of World War I",
                   "Explain in detail how photosynthesis works", "Who directed Oppenheimer?"].map((s) => (
@@ -141,6 +180,7 @@ export default function Chat() {
           )}
           {messages.map((m, i) => (
             <div key={i} className={`msg ${m.role}`}>
+              {m.content && !m.pending && <CopyButton text={m.content} />}
               {m.role === "user" ? (
                 <div className="bubble">{m.content}</div>
               ) : (
@@ -173,10 +213,26 @@ export default function Chat() {
           <div ref={endRef} />
         </div>
 
-        <div className="composer">
+        <div className={`composer ${dragging ? "drag" : ""}`}
+          onDragOver={(e) => { e.preventDefault(); setDragging(true); }}
+          onDragLeave={() => setDragging(false)}
+          onDrop={(e) => { e.preventDefault(); setDragging(false); attach(e.dataTransfer.files); }}>
+          {attachments.length > 0 && (
+            <div className="attachments">
+              {attachments.map((a) => (
+                <span key={a.source_id} className={`att-chip ${a.state}`} title={a.note || a.name}>
+                  {a.state === "reading" ? <span className="spinner" aria-hidden="true" /> : <span aria-hidden="true">{a.state === "ready" ? "📄" : "⚠"}</span>}
+                  <span className="att-name">{a.name}</span>
+                  {a.state !== "ready" && a.note && <span className="muted small">{a.note.slice(0, 60)}</span>}
+                  <button className="icon" aria-label={`Remove ${a.name}`} onClick={() => setAttachments((as) => as.filter((x) => x.source_id !== a.source_id))}>×</button>
+                </span>
+              ))}
+            </div>
+          )}
           <textarea
             value={input}
-            placeholder="Ask a question… (Enter to send, Shift+Enter for a new line)"
+            placeholder={attachments.some((a) => a.state === "ready") ? "Ask about the attached file… (Enter to send)"
+              : "Ask a question… (Enter to send, Shift+Enter for a new line)"}
             onChange={(e) => setInput(e.target.value)}
             onKeyDown={(e) => {
               if (e.key === "Enter" && !e.shiftKey) {
@@ -187,6 +243,10 @@ export default function Chat() {
             rows={2}
           />
           <div className="composer-bar">
+            <input ref={fileRef} type="file" multiple accept={ATTACH_ACCEPT} hidden
+              onChange={(e) => { attach(e.target.files); e.target.value = ""; }} />
+            <button className="icon-btn" aria-label="Attach images or PDFs" title="Attach images or PDFs (text is read with OCR)"
+              onClick={() => fileRef.current?.click()}>📎</button>
             <select value={model} onChange={(e) => setModel(e.target.value)} aria-label="Model">
               {chatModels.map((m) => <option key={m.name} value={m.name}>{m.fine_tuned ? "★ " : ""}{m.name}</option>)}
             </select>
@@ -201,11 +261,43 @@ export default function Chat() {
               Allow unverified general knowledge when no source matches
             </label>
             <span className="spacer" />
-            {busy ? <button onClick={() => abortRef.current?.abort()}>Stop</button> : <button className="primary" onClick={send} disabled={!input.trim()}>Send</button>}
+            {busy ? <button onClick={() => abortRef.current?.abort()}>Stop</button>
+              : <button className="primary" onClick={send} disabled={!input.trim() || reading} title={reading ? "Wait until the attachment is read" : undefined}>Send</button>}
           </div>
         </div>
       </section>
     </div>
+  );
+}
+
+/** Copies a message; shown when the message is hovered (always visible on touch screens and when focused). */
+function CopyButton({ text }: { text: string }) {
+  const [state, setState] = useState<"idle" | "copied" | "failed">("idle");
+  const copy = async () => {
+    try {
+      if (navigator.clipboard && window.isSecureContext) {
+        await navigator.clipboard.writeText(text);
+      } else {  // older browsers / plain-http hosts: fall back to a hidden textarea
+        const ta = document.createElement("textarea");
+        ta.value = text;
+        ta.style.position = "fixed";
+        ta.style.opacity = "0";
+        document.body.appendChild(ta);
+        ta.select();
+        const ok = document.execCommand("copy");
+        document.body.removeChild(ta);
+        if (!ok) throw new Error("copy failed");
+      }
+      setState("copied");
+    } catch {
+      setState("failed");
+    }
+    setTimeout(() => setState("idle"), 1500);
+  };
+  return (
+    <button className={`copy-btn ${state}`} onClick={copy} aria-label="Copy message" title="Copy">
+      {state === "copied" ? "✓ Copied" : state === "failed" ? "Copy failed" : "⧉ Copy"}
+    </button>
   );
 }
 

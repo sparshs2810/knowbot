@@ -91,6 +91,11 @@ def conn() -> sqlite3.Connection:
         _conn.execute("PRAGMA foreign_keys = ON")
         _conn.execute("PRAGMA journal_mode = WAL")
         _conn.executescript(SCHEMA)
+        # Added later: files attached in a chat (their source ids, JSON). Answers in that chat come from them.
+        cols = {r[1] for r in _conn.execute("PRAGMA table_info(chats)")}
+        if "attachments" not in cols:
+            _conn.execute("ALTER TABLE chats ADD COLUMN attachments TEXT NOT NULL DEFAULT '[]'")
+            _conn.commit()
     return _conn
 
 
