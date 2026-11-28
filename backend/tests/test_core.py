@@ -1,4 +1,5 @@
 """Unit tests for the pure logic (no Ollama or network needed). Run: .venv\\Scripts\\python -m pytest backend/tests -q"""
+import re
 import sys
 from pathlib import Path
 
@@ -130,6 +131,33 @@ def test_web_intent_tolerates_typos():
         assert _web_intent(yes), yes
     for no in ["who invented the web", "what is the internet", "tell me more", "who directed RRR", "check this claim"]:
         assert not _web_intent(no), no
+
+
+def test_ocr_reads_a_scanned_page():
+    """Draws text into an image, saves it as an image-only PDF, and checks OCR gets the words back (skips if OCR is missing)."""
+    import pytest
+    from app import ocr
+    if not ocr.available():
+        pytest.skip("rapidocr_onnxruntime / pypdfium2 not installed")
+    from io import BytesIO
+    from PIL import Image, ImageDraw, ImageFont
+    img = Image.new("L", (1700, 500), 255)
+    try:
+        font = ImageFont.truetype("arial.ttf", 48)
+    except OSError:
+        font = ImageFont.load_default(size=48)
+    d = ImageDraw.Draw(img)
+    d.text((80, 100), "The Supreme Court allowed the appeal in 1962.", fill=0, font=font)
+    d.text((80, 250), "Cess on sugar cane was held to be invalid.", fill=0, font=font)
+    buf = BytesIO()
+    img.save(buf, "PDF", resolution=200)
+    off, _ = ocr.pdf_pages(buf.getvalue(), None, "off")
+    pages, n = ocr.pdf_pages(buf.getvalue(), None, "auto")
+    assert n == 1 and not off[0][0].strip()          # no text layer: a plain read finds nothing
+    text, was_ocr = pages[0]
+    assert was_ocr
+    words = set(re.findall(r"[a-z0-9]+", text.lower()))
+    assert {"supreme", "court", "appeal", "1962", "cess", "sugar", "invalid"} <= words, text
 
 
 def test_chunking_overlap_and_size():

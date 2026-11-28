@@ -148,13 +148,15 @@ function AddSource({ onAdded, courtlistener }: { onAdded: (r: any) => void; cour
       case "oyez": return { terms: (f.terms || "2023").split(/[,\s]+/).filter(Boolean), limit_per_term: num("limit", 20) };
       case "courtlistener": return { query: f.query || "", limit: num("limit", 10) };
       case "indian_sc": return f.all === "yes"
-        ? { years: "all", limit_per_year: 0, max_pages: num("pages", 60), bulk: true, skip_existing: true, query: f.query || undefined }
+        ? { years: "all", limit_per_year: 0, max_pages: num("pages", 60), bulk: true, skip_existing: true, query: f.query || undefined, ocr: f.ocr || "off" }
         : { years: (f.years || "2024").split(/[,\s]+/).filter(Boolean).map(Number), limit_per_year: num("limit", 15),
-            query: f.query || undefined, max_pages: num("pages", 30), bulk: num("limit", 15) === 0 || num("limit", 15) > 100, skip_existing: true };
+            query: f.query || undefined, max_pages: num("pages", 30), bulk: num("limit", 15) === 0 || num("limit", 15) > 100, skip_existing: true,
+            ocr: f.ocr || "off" };
       case "arxiv": return { query: f.query || "", category: f.category || undefined, limit: num("limit", 20), sort: f.sort || "relevance" };
       case "wikidata_films": return { year_from: num("y0", 2023), year_to: num("y1", 2024), limit: num("limit", 25), min_sitelinks: num("links", 30), include_wikipedia: f.plot !== "no" };
       case "onthisday": return { days: num("days", 7), start: f.start || undefined };
-      case "web": return { url: f.url || "", max_pages: num("pages", 20), max_depth: num("depth", 1), path_prefix: f.prefix || "" };
+      case "web": return { url: f.url || "", max_pages: num("pages", 20), max_depth: num("depth", 1), path_prefix: f.prefix || "",
+                           include_pdfs: f.pdfs !== "no", ocr: f.ocr || "auto" };
     }
   };
 
@@ -216,6 +218,12 @@ function AddSource({ onAdded, courtlistener }: { onAdded: (r: any) => void; cour
             </>}
             <Field label="Only parties/summary containing" hint="optional, e.g. union of india"><input value={f.query || ""} onChange={set("query")} /></Field>
             <Field label="Max pages per judgment"><input type="number" value={f.pages || 30} onChange={set("pages")} /></Field>
+            <Field label="OCR scanned judgments" hint="almost all have text; Auto also retries ones that had none">
+              <select value={f.ocr || "off"} onChange={set("ocr")}>
+                <option value="off">Off (fastest)</option>
+                <option value="auto">Auto: only pages with no text</option>
+              </select>
+            </Field>
           </div>
           <p className="muted small">Full judgment text from the CC-BY-4.0 "Indian Supreme Court Judgments" open dataset (Dattam Labs). No key needed.</p>
         </>}
@@ -242,6 +250,10 @@ function AddSource({ onAdded, courtlistener }: { onAdded: (r: any) => void; cour
             <Field label="Max pages"><input type="number" value={f.pages || 20} onChange={set("pages")} /></Field>
             <Field label="Link depth"><input type="number" value={f.depth || 1} onChange={set("depth")} /></Field>
             <Field label="Only paths starting with" hint="optional, e.g. /docs/"><input value={f.prefix || ""} onChange={set("prefix")} /></Field>
+            <Field label="Linked PDFs on the site">
+              <select value={f.pdfs || "yes"} onChange={set("pdfs")}><option value="yes">Read them too</option><option value="no">Skip</option></select>
+            </Field>
+            {f.pdfs !== "no" && <OcrSelect value={f.ocr || "auto"} onChange={(v) => setF({ ...f, ocr: v })} />}
           </div>
           <p className="muted small">The crawler stays on the same site, obeys robots.txt and crawl-delay, and waits at least 1 s between pages.
             Only crawl sites whose terms allow it.</p>
@@ -253,8 +265,21 @@ function AddSource({ onAdded, courtlistener }: { onAdded: (r: any) => void; cour
   );
 }
 
+function OcrSelect({ value, onChange }: { value: string; onChange: (v: string) => void }) {
+  return (
+    <Field label="OCR for scanned PDFs" hint="reads text from page images">
+      <select value={value} onChange={(e) => onChange(e.target.value)}>
+        <option value="auto">Auto: only pages with no text</option>
+        <option value="force">Every page (text layer is garbled)</option>
+        <option value="off">Off (fastest)</option>
+      </select>
+    </Field>
+  );
+}
+
 function Upload({ onUploaded }: { onUploaded: (r: any) => void }) {
   const [category, setCategory] = useState("general");
+  const [ocr, setOcr] = useState("auto");
   const [err, setErr] = useState<string>();
   const [drag, setDrag] = useState(false);
   const upload = async (files: FileList | null) => {
@@ -263,6 +288,7 @@ function Upload({ onUploaded }: { onUploaded: (r: any) => void }) {
       const fd = new FormData();
       fd.append("file", file);
       fd.append("category", category);
+      fd.append("ocr", ocr);
       try {
         onUploaded(await api("/knowledge/upload", { method: "POST", body: fd }));
       } catch (e) {
@@ -273,12 +299,15 @@ function Upload({ onUploaded }: { onUploaded: (r: any) => void }) {
   return (
     <section className="card">
       <h3>Upload documents</h3>
-      <Field label="Category"><select value={category} onChange={(e) => setCategory(e.target.value)}>{CATEGORIES.map((c) => <option key={c}>{c}</option>)}</select></Field>
+      <div className="grid two tight">
+        <Field label="Category"><select value={category} onChange={(e) => setCategory(e.target.value)}>{CATEGORIES.map((c) => <option key={c}>{c}</option>)}</select></Field>
+        <OcrSelect value={ocr} onChange={setOcr} />
+      </div>
       <label className={`drop ${drag ? "drag" : ""}`} onDragOver={(e) => { e.preventDefault(); setDrag(true); }} onDragLeave={() => setDrag(false)}
         onDrop={(e) => { e.preventDefault(); setDrag(false); upload(e.dataTransfer.files); }}>
         <input type="file" multiple accept=".pdf,.docx,.txt,.md,.html,.htm" onChange={(e) => upload(e.target.files)} hidden />
         <strong>Drop files or click to choose</strong>
-        <span className="muted small">PDF, DOCX, TXT, Markdown, HTML · text is extracted locally (scanned PDFs need OCR, not included)</span>
+        <span className="muted small">PDF, DOCX, TXT, Markdown, HTML · everything is read locally; scanned PDF pages are OCR'd on the CPU (about 1–3 s per page)</span>
       </label>
       {err && <div className="notice warn">{err}</div>}
     </section>

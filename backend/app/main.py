@@ -195,7 +195,9 @@ def add_preset(preset_id: str):
 
 
 @app.post("/api/knowledge/upload")
-async def upload(file: UploadFile = File(...), category: str = Form("general")):
+async def upload(file: UploadFile = File(...), category: str = Form("general"), ocr: str = Form("auto")):
+    if ocr not in ("auto", "force", "off"):
+        _bad(ValueError("ocr must be auto, force or off"))
     name = Path(file.filename or "upload").name
     if Path(name).suffix.lower() not in (".pdf", ".docx", ".txt", ".md", ".html", ".htm"):
         _bad(ValueError("Supported: PDF, DOCX, TXT, MD, HTML"))
@@ -203,7 +205,7 @@ async def upload(file: UploadFile = File(...), category: str = Form("general")):
     dest = UPLOAD_DIR / safe
     with dest.open("wb") as f:
         shutil.copyfileobj(file.file, f)
-    sid = knowledge.create_source("upload", safe, category, {"path": str(dest)})
+    sid = knowledge.create_source("upload", safe, category, {"path": str(dest), "ocr": ocr})
     return {"id": sid, "job_id": _sync_job(sid, safe)}
 
 

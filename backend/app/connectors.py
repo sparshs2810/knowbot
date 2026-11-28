@@ -15,7 +15,7 @@ from dataclasses import dataclass, field
 from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Callable, Iterator
-from urllib.parse import urldefrag, urljoin, urlparse
+from urllib.parse import unquote, urldefrag, urljoin, urlparse
 
 import httpx
 from defusedxml import ElementTree as ET
@@ -225,16 +225,12 @@ def _ddmmyyyy(s: str | None) -> str:
         return s or "unknown"
 
 
-def pdf_text(data: bytes, max_pages: int) -> tuple[str, int]:
-    """Extracts text from the first max_pages pages. Top-level so it can run in a process pool."""
-    from io import BytesIO
-    from pypdf import PdfReader
-    try:
-        reader = PdfReader(BytesIO(data))
-        n = len(reader.pages)
-        return "\n".join((p.extract_text() or "") for p in reader.pages[:max_pages]), n
-    except Exception:
-        return "", 0
+def pdf_text(data: bytes, max_pages: int, ocr: str = "off") -> tuple[str, int]:
+    """Extracts text from the first max_pages pages (OCR for scanned pages when ocr="auto"/"force").
+    Top-level so it can run in a process pool."""
+    from .ocr import pdf_pages
+    pages, n = pdf_pages(data, max_pages, ocr)
+    return "\n".join(t for t, _ in pages), n
 
 
 def _insc_doc(r: dict, year: int, body: str, n_pages: int, max_pages: int) -> FetchedDoc | None:
@@ -267,7 +263,7 @@ def _insc_doc(r: dict, year: int, body: str, n_pages: int, max_pages: int) -> Fe
 
 
 def _insc_archive_docs(http: Http, year: int, rows: list[dict], max_pages: int, workers: int,
-                       report: Callable[[str], None]) -> Iterator[FetchedDoc]:
+                       report: Callable[[str], None], ocr: str = "off") -> Iterator[FetchedDoc]:
     """Bulk mode: download the year's English tar once, extract PDF text in parallel processes, then delete the tar."""
     import tarfile
     from concurrent.futures import ProcessPoolExecutor
@@ -289,7 +285,7 @@ def _insc_archive_docs(http: Http, year: int, rows: list[dict], max_pages: int, 
             batch: list[tuple[dict, bytes]] = []
 
             def run(batch):
-                futs = [(r, pool.submit(pdf_text, data, max_pages)) for r, data in batch]
+                futs = [(r, pool.submit(pdf_text, data, max_pages, ocr)) for r, data in batch]
                 for r, fut in futs:
                     try:
                         body, n_pages = fut.result(timeout=300)
@@ -314,7 +310,8 @@ def _insc_archive_docs(http: Http, year: int, rows: list[dict], max_pages: int, 
 
 def indian_sc(cfg: dict, http: Http, report: Callable[[float, str], None]) -> Iterator[FetchedDoc]:
     """config: years (list, or "all" = 1950..this year), limit_per_year (0 = all), query, max_pages,
-    bulk (download one archive per year instead of single PDFs), skip_ids (external ids already stored; set by sync)."""
+    bulk (download one archive per year instead of single PDFs), skip_ids (external ids already stored; set by sync),
+    ocr ("off" default; "auto" = OCR scanned pages, and retry judgments that earlier had no usable text)."""
     import os
     years_cfg = cfg.get("years", [date.today().year - 1])
     years = list(range(1950, date.today().year + 1)) if years_cfg == "all" else [int(y) for y in years_cfg]
@@ -324,7 +321,9 @@ def indian_sc(cfg: dict, http: Http, report: Callable[[float, str], None]) -> It
     from .config import DATA_DIR
     unusable_path = DATA_DIR / "cache" / "insc" / "unusable.json"  # judgments without extractable English text
     unusable: set[str] = set(json.loads(unusable_path.read_text(encoding="utf-8"))) if unusable_path.exists() else set()
-    skip = set(cfg.get("skip_ids") or []) | {f"insc:{p}" for p in unusable}
+    ocr_mode = cfg.get("ocr") or "off"
+    # With OCR on, judgments that had no usable text before are retried (they are usually scanned).
+    skip = set(cfg.get("skip_ids") or []) | (set() if ocr_mode != "off" else {f"insc:{p}" for p in unusable})
     bulk = bool(cfg.get("bulk", False))
     workers = max(2, min(16, (os.cpu_count() or 4) // 2))
 
@@ -357,7 +356,7 @@ def indian_sc(cfg: dict, http: Http, report: Callable[[float, str], None]) -> It
     for year, rows in plan:
         if bulk:
             n, got = 0, set()
-            for n, doc in enumerate(_insc_archive_docs(http, year, rows, max_pages, workers, lambda m: rep(m)), start=1):
+            for n, doc in enumerate(_insc_archive_docs(http, year, rows, max_pages, workers, lambda m: rep(m), ocr_mode), start=1):
                 rep(f"{year}: {doc.title[:50]}", n)
                 got.add(doc.external_id)
                 yield doc
@@ -373,7 +372,7 @@ def indian_sc(cfg: dict, http: Http, report: Callable[[float, str], None]) -> It
                 data = http.get(f"{INSC_BUCKET}/data/pdf/year={year}/english/{r['path']}_EN.pdf", interval=0.3).content
             except Exception:
                 continue  # some judgments have no English PDF
-            doc = _insc_doc(r, year, *pdf_text(data, max_pages), max_pages)
+            doc = _insc_doc(r, year, *pdf_text(data, max_pages, ocr_mode), max_pages)
             if doc:
                 yield doc
         done += len(rows)
@@ -526,6 +525,8 @@ def web(cfg: dict, http: Http, report: Callable[[float, str], None]) -> Iterator
         raise ValueError("Only http(s) URLs can be crawled")
     max_pages, max_depth = int(cfg.get("max_pages", 20)), int(cfg.get("max_depth", 1))
     prefix = cfg.get("path_prefix") or ""
+    include_pdfs = cfg.get("include_pdfs", True)  # linked PDFs on the same site count as pages
+    ocr_mode = cfg.get("ocr") or "auto"
     host = urlparse(start).netloc
     seen, queue, done, skipped = {start}, [(start, 0)], 0, 0
     while queue and done < max_pages:
@@ -539,7 +540,21 @@ def web(cfg: dict, http: Http, report: Callable[[float, str], None]) -> Iterator
             r = http.get(url, interval=max(1.0, http.crawl_delay(url) or 0))
         except Exception:
             continue
-        if "html" not in r.headers.get("content-type", ""):
+        ctype = r.headers.get("content-type", "")
+        if "pdf" in ctype or urlparse(url).path.lower().endswith(".pdf"):
+            if not include_pdfs or len(r.content) > 50_000_000:
+                continue
+            report(done / max_pages, f"Reading PDF {url}" + (" (OCR for scanned pages)" if ocr_mode != "off" else ""))
+            from .ocr import pdf_pages
+            pages, _ = pdf_pages(r.content, int(cfg.get("max_pdf_pages", 200)), ocr_mode)
+            text = "\n\n".join(f"[page {i + 1}{', OCR' if o else ''}]\n{t.strip()}" for i, (t, o) in enumerate(pages))
+            done += 1
+            if len(re.sub(r"\[page \d+(, OCR)?\]", "", text).strip()) > 200:
+                yield FetchedDoc(external_id=f"web:{url}", title=unquote(urlparse(url).path.rsplit("/", 1)[-1]) or url, text=text,
+                                 url=url, license=cfg.get("license") or "Copyright of the website owner — stored locally for personal use",
+                                 meta={"ocr_pages": sum(o for _, o in pages)})
+            continue
+        if "html" not in ctype:
             continue
         title, text = _extract_html(r.text, url)
         done += 1
@@ -551,19 +566,20 @@ def web(cfg: dict, http: Http, report: Callable[[float, str], None]) -> Iterator
                 nxt = urldefrag(urljoin(url, a["href"]))[0]
                 p = urlparse(nxt)
                 if p.scheme in ("http", "https") and p.netloc == host and p.path.startswith(prefix) and nxt not in seen \
-                        and not re.search(r"\.(pdf|jpg|jpeg|png|gif|zip|mp4|mp3|svg|css|js)$", p.path, re.I):
+                        and not re.search(r"\.(jpg|jpeg|png|gif|zip|mp4|mp3|svg|css|js)$", p.path, re.I) \
+                        and (include_pdfs or not p.path.lower().endswith(".pdf")):
                     seen.add(nxt)
                     queue.append((nxt, depth + 1))
 
 
 # ---------------------------------------------------------------- Uploaded documents
 
-def extract_file(path: Path) -> str:
+def extract_file(path: Path, ocr: str = "auto", report: Callable[[int, int], None] | None = None) -> str:
     ext = path.suffix.lower()
     if ext == ".pdf":
-        from pypdf import PdfReader
-        reader = PdfReader(str(path))
-        return "\n\n".join(f"[page {i + 1}]\n{(p.extract_text() or '').strip()}" for i, p in enumerate(reader.pages))
+        from .ocr import pdf_pages
+        pages, _ = pdf_pages(path.read_bytes(), None, ocr, report)
+        return "\n\n".join(f"[page {i + 1}{', OCR' if was_ocr else ''}]\n{t.strip()}" for i, (t, was_ocr) in enumerate(pages))
     if ext == ".docx":
         import docx
         d = docx.Document(str(path))
@@ -576,12 +592,15 @@ def extract_file(path: Path) -> str:
 
 def upload(cfg: dict, http: Http, report: Callable[[float, str], None]) -> Iterator[FetchedDoc]:
     path = Path(cfg["path"])
-    report(0.1, f"Extracting {path.name}")
-    text = extract_file(path)
-    if not text.strip():
-        raise RuntimeError(f"No text could be extracted from {path.name} (scanned PDFs need OCR, which is not included)")
+    ocr = cfg.get("ocr") or "auto"
+    report(0.05, f"Extracting {path.name}")
+    text = extract_file(path, ocr, lambda i, n: report(0.05 + 0.85 * i / max(1, n), f"Reading {path.name}: page {i + 1} of {n}"))
+    if not re.sub(r"\[page \d+(, OCR)?\]", "", text).strip():
+        raise RuntimeError(f"No text could be extracted from {path.name}" + (" (OCR is off for this upload)" if ocr == "off" else
+                                                                             " (OCR found no readable text)"))
+    n_ocr = text.count(", OCR]")
     yield FetchedDoc(external_id=f"file:{path.name}", title=cfg.get("title") or path.name, text=text, url=None,
-                     license=cfg.get("license") or "Uploaded by user", meta={"file": path.name})
+                     license=cfg.get("license") or "Uploaded by user", meta={"file": path.name, "ocr_pages": n_ocr})
 
 
 CONNECTORS: dict[str, Callable] = {
